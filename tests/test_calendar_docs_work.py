@@ -183,3 +183,70 @@ async def test_note_edit_rules(client, firm):
     await client.post(f"{API}/cases/{case['id']}/assignments", headers=firm.h("lawyer"), json={"user_ids": [firm.junior["id"]]})
     assert (await client.patch(f"{API}/notes/{note['id']}", headers=firm.h("junior"), json={"body": "hack"})).status_code == 403
     assert (await client.delete(f"{API}/notes/{note['id']}", headers=firm.h("lawyer"))).status_code == 204
+
+
+async def test_manual_hearing_gets_automatic_reminder(client, firm):
+    """A hearing added by hand is reminded automatically (no one schedules it), with the
+    default channels incl. a voice call; moving it reschedules, deleting it removes it."""
+    case = await add_case(client, firm)
+    auto = lambda rs: [r for r in rs if r["auto_generated"] and r.get("hearing_id")]
+    h = (
+        await client.post(
+            f"{API}/hearings",
+            headers=firm.h("lawyer"),
+            json={"case_id": case["id"], "hearing_date": "2027-01-10", "start_time": "14:30", "purpose": "Mediation"},
+        )
+    ).json()
+    rs = auto((await client.get(f"{API}/reminders", headers=firm.h("lawyer"), params={"case_id": case["id"]})).json()["items"])
+    assert len(rs) == 1 and rs[0]["hearing_id"] == h["id"]
+    assert set(rs[0]["channels"]) == {"in_app", "email", "call"}
+    assert rs[0]["event_at"].startswith("2027-01-10T09:00")  # 14:30 IST
+    jobs = (await client.get(f"{API}/reminders/{rs[0]['id']}/jobs", headers=firm.h("lawyer"))).json()
+    assert any(j["channel"] == "call" for j in jobs)
+
+    await client.patch(f"{API}/hearings/{h['id']}", headers=firm.h("lawyer"), json={"hearing_date": "2027-02-01"})
+    rs = auto((await client.get(f"{API}/reminders", headers=firm.h("lawyer"), params={"case_id": case["id"]})).json()["items"])
+    assert [r["event_at"][:10] for r in rs if r["is_active"]] == ["2027-02-01"]
+    # the court-synced next-hearing reminder is untouched by manual hearings
+    synced = [
+        r
+        for r in (await client.get(f"{API}/reminders", headers=firm.h("lawyer"), params={"case_id": case["id"]})).json()["items"]
+        if r["auto_generated"] and not r.get("hearing_id")
+    ]
+    assert all(r["is_active"] for r in synced)
+
+    await client.delete(f"{API}/hearings/{h['id']}", headers=firm.h("lawyer"))
+    rs = auto((await client.get(f"{API}/reminders", headers=firm.h("lawyer"), params={"case_id": case["id"]})).json()["items"])
+    assert not [r for r in rs if r["is_active"]]
+
+
+async def test_agenda_today_tomorrow_week_and_needs_update(client, firm, Session):
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from app.core.timeutil import today_local
+    from app.models import Case
+
+    case = await add_case(client, firm)
+    t = today_local()
+    for d, purpose in [(0, "Arguments"), (1, "Evidence"), (5, "Orders"), (12, "Too far")]:
+        await client.post(
+            f"{API}/hearings",
+            headers=firm.h("lawyer"),
+            json={"case_id": case["id"], "hearing_date": (t + timedelta(days=d)).isoformat(), "purpose": purpose, "start_time": "10:30"},
+        )
+    other = await add_case(client, firm, cnr="TSHY020004562023")
+    async with Session() as db:  # date passed, court has not given a new one
+        await db.execute(update(Case).where(Case.id == other["id"]).values(next_hearing_date=t - timedelta(days=3)))
+        await db.commit()
+    a = (await client.get(f"{API}/hearings/agenda", headers=firm.h("lawyer"))).json()
+    assert a["today"] == t.isoformat()
+    assert [i["purpose"] for i in a["today_items"]] == ["Arguments"]
+    assert [i["purpose"] for i in a["tomorrow"]] == ["Evidence"]
+    assert "Orders" in [i["purpose"] for i in a["this_week"]] and "Too far" not in [i["purpose"] for i in a["this_week"]]
+    assert [i["case_id"] for i in a["needs_update"]] == [other["id"]]
+    assert a["today_items"][0]["case_number"] is not None or a["today_items"][0]["cnr"]
+    # juniors only see their assigned cases
+    j = (await client.get(f"{API}/hearings/agenda", headers=firm.h("junior"))).json()
+    assert j["today_items"] == [] and j["needs_update"] == []

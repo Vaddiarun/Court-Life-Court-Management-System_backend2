@@ -128,6 +128,10 @@ class ExotelVoiceProvider(VoiceProvider):
         from app.core.db import SessionLocal
         from app.models import VoiceMessage
 
+        from app.i18n import translations_available
+
+        if (language or "en") not in translations_available():
+            language = "en"  # the script fell back to English text, so speak it in English
         # Exotel limits CustomField (128 chars), so the script is stored and only its id is sent;
         # the Greeting applet's URL (/webhooks/exotel/greeting) reads it back during the call.
         async with SessionLocal() as s:

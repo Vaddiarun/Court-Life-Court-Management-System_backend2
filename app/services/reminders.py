@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.i18n import t
-from app.models import CallAttempt, Case, ClientCaseAccess, Notification, NotificationJob, Reminder, Tenant, User
+from app.models import CallAttempt, Case, ClientCaseAccess, Hearing, Notification, NotificationJob, Reminder, Tenant, User
 from app.models.enums import CallStatus, Channel, JobStatus
 from app.providers.messaging import ChannelError, get_email, get_sms, get_voice
 from app.services.notify import case_team_ids
@@ -20,9 +20,16 @@ TZ = ZoneInfo(settings.TIMEZONE)
 FINAL_FAIL_CALL = {CallStatus.BUSY, CallStatus.NO_ANSWER, CallStatus.FAILED}
 
 
-def hearing_event_at(d: date) -> datetime:
+def hearing_event_at(d: date, start_time: str | None = None) -> datetime:
     """Courts sit from ~10:30 local; use that as the event time for date-only hearings."""
-    return datetime.combine(d, time(10, 30), TZ).astimezone(UTC)
+    at = time(10, 30)
+    if start_time:
+        try:
+            hh, mm = (int(x) for x in start_time.split(":")[:2])
+            at = time(hh, mm)
+        except ValueError:
+            pass
+    return datetime.combine(d, at, TZ).astimezone(UTC)
 
 
 def schedule_times(reminder: Reminder) -> list[datetime]:
@@ -73,16 +80,14 @@ async def build_jobs(db: AsyncSession, reminder: Reminder, now: datetime | None 
     return count
 
 
-async def create_auto_hearing_reminder(db: AsyncSession, case: Case, hearing_date: date) -> Reminder | None:
-    tenant = await db.get(Tenant, case.tenant_id)
-    cfg = (tenant.settings or {}) if tenant else {}
-    if not cfg.get("auto_hearing_reminders", True):
-        return None
-    # retire previous auto reminders for this case
+async def retire_auto_reminders(db: AsyncSession, case_id: uuid.UUID, hearing_id: uuid.UUID | None) -> None:
+    """Deactivate the automatic reminder(s) for one hearing: a manual hearing (hearing_id),
+    or the court-synced next hearing (hearing_id None). Others on the case are kept."""
+    cond = Reminder.hearing_id == hearing_id if hearing_id else Reminder.hearing_id.is_(None)
     old = (
         (
             await db.execute(
-                select(Reminder).where(Reminder.case_id == case.id, Reminder.auto_generated.is_(True), Reminder.is_active.is_(True))
+                select(Reminder).where(Reminder.case_id == case_id, Reminder.auto_generated.is_(True), Reminder.is_active.is_(True), cond)
             )
         )
         .scalars()
@@ -91,6 +96,16 @@ async def create_auto_hearing_reminder(db: AsyncSession, case: Case, hearing_dat
     for r in old:
         r.is_active = False
         await cancel_pending_jobs(db, r.id)
+
+
+async def create_auto_hearing_reminder(db: AsyncSession, case: Case, hearing_date: date, hearing: Hearing | None = None) -> Reminder | None:
+    """Automatic reminder for a hearing, using the firm's settings (Firm settings page).
+    Called when court sync finds a new next-hearing date, and when staff add a manual hearing."""
+    tenant = await db.get(Tenant, case.tenant_id)
+    cfg = (tenant.settings or {}) if tenant else {}
+    await retire_auto_reminders(db, case.id, hearing.id if hearing else None)
+    if not cfg.get("auto_hearing_reminders", True):
+        return None
     recipients = await case_team_ids(db, case, include_clients=bool(cfg.get("auto_reminders_include_clients", True)))
     if not recipients:
         return None
@@ -98,10 +113,11 @@ async def create_auto_hearing_reminder(db: AsyncSession, case: Case, hearing_dat
         tenant_id=case.tenant_id,
         case_id=case.id,
         reminder_type="hearing",
+        hearing_id=hearing.id if hearing else None,
         title=f"Hearing: {case.title}"[:300],
-        event_at=hearing_event_at(hearing_date),
+        event_at=hearing_event_at(hearing_date, hearing.start_time if hearing else None),
         offsets_days=cfg.get("auto_reminder_offsets", settings.AUTO_REMINDER_OFFSETS),
-        channels=cfg.get("auto_reminder_channels", [Channel.IN_APP.value]),
+        channels=cfg.get("auto_reminder_channels", settings.AUTO_REMINDER_CHANNELS),
         recipient_ids=[str(r) for r in recipients],
         auto_generated=True,
     )
@@ -198,6 +214,9 @@ async def dispatch_job(db: AsyncSession, job: NotificationJob, now: datetime) ->
             ok, next_window = _in_call_window(now)
             if not ok:
                 job.scheduled_at = next_window
+                job.last_error = (
+                    f"Waiting for calling hours ({settings.CALL_WINDOW_START_HOUR:02d}:00–{settings.CALL_WINDOW_END_HOUR:02d}:00 IST)"
+                )
                 return "deferred"
             voice = get_voice()
             call_lang = user.language if voice.supports_language(user.language or "en") else "en"

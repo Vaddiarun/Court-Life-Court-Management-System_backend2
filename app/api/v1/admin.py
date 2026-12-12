@@ -18,9 +18,10 @@ router = APIRouter(prefix="/admin", tags=["super-admin"])
 
 @router.post("/tenants", response_model=TenantOut, status_code=201)
 async def create_tenant(body: TenantIn, admin: SuperAdmin, db: DB, request: Request):
-    if (await db.execute(select(Tenant.id).where(Tenant.slug == body.slug))).first():
-        raise HTTPException(status.HTTP_409_CONFLICT, "Slug already in use")
-    from app.api.v1.auth import phone_taken
+    from app.api.v1.auth import _unique_slug, phone_taken
+
+    # Never reject the workspace ID: clean whatever was typed (or use the firm name) and make it unique.
+    body.slug = await _unique_slug(db, body.slug or body.name, fallback=body.name)
 
     if body.admin_email and (await db.execute(select(User.id).where(User.email == body.admin_email.lower()))).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "Admin email already registered")

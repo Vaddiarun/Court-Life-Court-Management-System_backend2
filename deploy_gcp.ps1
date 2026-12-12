@@ -78,7 +78,8 @@ if (Test-Path $SecretsFile) {
 # ---------------------------------------------------------------- APIs
 Step "Enabling Google Cloud APIs (first time takes 1-2 minutes)"
 G services enable run.googleapis.com sqladmin.googleapis.com cloudbuild.googleapis.com `
-    artifactregistry.googleapis.com cloudscheduler.googleapis.com storage.googleapis.com iam.googleapis.com
+    artifactregistry.googleapis.com cloudscheduler.googleapis.com storage.googleapis.com iam.googleapis.com `
+    texttospeech.googleapis.com
 Ok "APIs enabled"
 
 # ---------------------------------------------------------------- database
@@ -122,6 +123,7 @@ if (-not (GExists iam service-accounts describe $Sa)) {
     Start-Sleep -Seconds 10   # new accounts take a moment to become usable in policies
 }
 G projects add-iam-policy-binding $ProjectId --member="serviceAccount:$Sa" --role="roles/cloudsql.client" --condition=None --quiet | Out-Null
+G projects add-iam-policy-binding $ProjectId --member="serviceAccount:$Sa" --role="roles/serviceusage.serviceUsageConsumer" --condition=None --quiet | Out-Null  # Google TTS
 G storage buckets add-iam-policy-binding "gs://$Bucket" --member="serviceAccount:$Sa" --role="roles/storage.objectAdmin" | Out-Null
 # Cloud Build runs as the default compute account on new projects; let it build and push images
 $BuildSa = "$ProjectNumber-compute@developer.gserviceaccount.com"
@@ -152,6 +154,7 @@ $managed = [ordered]@{
     "STORAGE_BACKEND"          = "gcs"
     "GCS_BUCKET"               = $Bucket
     "RUN_SCHEDULER_IN_PROCESS" = "false"   # Cloud Scheduler calls /cron/tick instead
+    "GOOGLE_TTS_ENABLED"       = "true"    # Telugu/Hindi/... reminder calls in a natural voice
     "WEB_CONCURRENCY"          = "1"
     "PASSWORD_LOGIN_ENABLED"   = "false"
 }

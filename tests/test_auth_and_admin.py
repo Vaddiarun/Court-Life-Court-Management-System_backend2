@@ -100,9 +100,10 @@ async def test_tenant_crud_and_duplicates(client, super_token, firm):
         headers=h,
         json={"name": "Dup", "slug": "alpha", "admin_email": "x@x.in", "admin_name": "X", "admin_password": PASSWORD},
     )
-    assert dup.status_code == 409
+    # a workspace ID already in use is never an error: the new firm just gets a unique variant
+    assert dup.status_code == 201 and dup.json()["slug"].startswith("alpha-") and dup.json()["slug"] != "alpha"
     lst = (await client.get(f"{API}/admin/tenants?q=alpha", headers=h)).json()
-    assert lst["total"] == 1
+    assert lst["total"] == 2  # the original firm and the new one
     r = await client.patch(f"{API}/admin/tenants/{firm.tenant_id}", headers=h, json={"plan": "enterprise", "monthly_api_allowance": 20000})
     assert r.status_code == 200 and r.json()["plan"] == "enterprise"
     users = (await client.get(f"{API}/admin/tenants/{firm.tenant_id}/users", headers=h)).json()
@@ -139,7 +140,8 @@ async def test_tenant_validation(client, super_token):
         headers=auth(super_token),
         json={"name": "Bad", "slug": "Bad Slug!", "admin_email": "a@b.in", "admin_name": "A", "admin_password": PASSWORD},
     )
-    assert r.status_code == 422
+    # any typed workspace ID is accepted and cleaned up
+    assert r.status_code == 201 and r.json()["slug"] == "bad-slug"
 
 
 # ------------------------------------------------------------------ firm admin
@@ -316,3 +318,24 @@ async def test_otp_dev_mode_returns_code_and_accepts_local_number_format(client,
 async def test_otp_dev_hint_for_unknown_number(client, firm):
     r = await client.post(f"{API}/auth/otp/request", json={"phone": "9000000000"})
     assert r.status_code == 202 and "dev_hint" in r.json() and "dev_code" not in r.json()
+
+
+async def test_onboard_firm_without_slug_makes_one_from_name(client, super_token):
+    h = {"Authorization": f"Bearer {super_token}"}
+    body = {"name": "KURUBA SAI HARI KISHORE BABU", "admin_name": "Kishore", "admin_phone": "+919876500001"}
+    r = await client.post(f"{API}/admin/tenants", headers=h, json=body)
+    assert r.status_code == 201, r.text
+    assert r.json()["slug"] == "kuruba-sai-hari-kishore-babu"
+    # same name again: still created, with a different ID
+    r2 = await client.post(f"{API}/admin/tenants", headers=h, json={**body, "admin_phone": "+919876500002"})
+    assert r2.status_code == 201 and r2.json()["slug"].startswith("kuruba-sai-hari-kishore-babu-")
+
+
+async def test_onboard_firm_accepts_any_workspace_id(client, super_token):
+    h = {"Authorization": f"Bearer {super_token}"}
+    base = {"name": "Rao & Partners", "admin_name": "Rao"}
+    cases = [("k", "k-firm"), ("JSK & Co", "jsk-co"), ("   ", "rao-partners"), ("!!!", "rao-partners-")]
+    for i, (typed, expect) in enumerate(cases):
+        r = await client.post(f"{API}/admin/tenants", headers=h, json={**base, "slug": typed, "admin_phone": f"+91987650010{i}"})
+        assert r.status_code == 201, (typed, r.text)
+        assert r.json()["slug"].startswith(expect), (typed, r.json()["slug"])

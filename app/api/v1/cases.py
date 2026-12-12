@@ -48,6 +48,7 @@ from app.schemas import (
     SyncRunOut,
     UserOut,
 )
+from app.services.billing import ensure_can_add
 from app.services.notify import notify_users
 from app.services.sync import TRACKED_FIELDS, compute_next_sync, fetch_record, ingest_record, sync_case_now
 from app.services.usage import record_usage
@@ -140,6 +141,60 @@ async def _fetch_or_pull_live(db, provider, tenant_id, cnr: str) -> CaseRecord:
     raise CaseFetchPending(cnr)
 
 
+def get_court_provider_or_none():
+    try:
+        return get_court_provider()
+    except Exception:  # noqa: BLE001 - not configured (e.g. missing API key)
+        return None
+
+
+async def _fetch_record_quick(db, provider, tenant_id, cnr: str, *, ask_live: bool) -> CaseRecord:
+    """One read for background imports (no waiting): if the provider has not indexed the CNR
+    yet, optionally ask it to fetch it live and let the caller retry a few minutes later."""
+    try:
+        return await fetch_record(db, provider, tenant_id, cnr)
+    except CaseNotFound:
+        if ask_live:
+            try:
+                await provider.request_refresh(cnr)
+                record_usage(db, tenant_id, provider.name, "refresh", cnr=cnr)
+            except ProviderError:
+                pass
+        raise
+
+
+async def create_case_from_record(
+    db,
+    *,
+    tenant_id,
+    cnr: str,
+    record: CaseRecord,
+    provider_name: str,
+    actor: User | None,
+    lead_lawyer_id,
+    sync_enabled: bool = True,
+    clients: list[User] | None = None,
+    source: CaseSource = CaseSource.PROVIDER,
+) -> Case:
+    """Create a case from a fetched court record: hearings, history and automatic reminders."""
+    case = Case(
+        tenant_id=tenant_id,
+        cnr=cnr,
+        title=record.title,
+        source=source,
+        sync_enabled=sync_enabled,
+        lead_lawyer_id=lead_lawyer_id,
+        created_by_id=actor.id if actor else None,
+    )
+    db.add(case)
+    await db.flush()
+    if clients:
+        await _grant_clients(db, case, clients)  # before ingest so auto reminders include clients
+        await db.flush()
+    await ingest_record(db, case, record, provider_name, "create", actor)
+    return case
+
+
 class CaseFetchPending(CaseNotFound):
     """The provider accepted a live fetch but the record is not ready yet."""
 
@@ -185,6 +240,7 @@ async def provider_search(body: SearchIn, user: Manager, db: DB):
 
 @router.post("/from-cnr", response_model=CaseOut, status_code=201)
 async def add_case_from_cnr(body: CaseFromCnrIn, user: Manager, db: DB, request: Request):
+    await ensure_can_add(db, user.tenant_id, "cases")
     cnr = _cnr_or_422(body.cnr)
     if existing := await _existing_case_id(db, user.tenant_id, cnr):
         raise HTTPException(status.HTTP_409_CONFLICT, {"message": "Case already in workspace", "case_id": str(existing)})
@@ -204,20 +260,17 @@ async def add_case_from_cnr(body: CaseFromCnrIn, user: Manager, db: DB, request:
             await db.commit()
             raise _provider_http_error(e) from None
     clients = await _validate_people(db, user.tenant_id, body.client_ids, clients=True)
-    case = Case(
+    case = await create_case_from_record(
+        db,
         tenant_id=user.tenant_id,
         cnr=cnr,
-        title=record.title,
-        source=CaseSource.PROVIDER,
-        sync_enabled=body.sync_enabled,
+        record=record,
+        provider_name=provider.name,
+        actor=user,
         lead_lawyer_id=await _resolve_lead(db, user, body.lead_lawyer_id),
-        created_by_id=user.id,
+        sync_enabled=body.sync_enabled,
+        clients=clients,
     )
-    db.add(case)
-    await db.flush()
-    await _grant_clients(db, case, clients)  # before ingest so auto reminders include clients
-    await db.flush()
-    await ingest_record(db, case, record, provider.name, "create", user)
     if cache:
         await db.delete(cache)
     await audit(db, user, "case.created", "case", case.id, {"cnr": cnr, "source": "provider"}, request)
@@ -227,6 +280,7 @@ async def add_case_from_cnr(body: CaseFromCnrIn, user: Manager, db: DB, request:
 
 @router.post("", response_model=CaseOut, status_code=201)
 async def create_manual_case(body: CaseManualIn, user: Manager, db: DB, request: Request):
+    await ensure_can_add(db, user.tenant_id, "cases")
     """Manual case entry with duplicate detection (PRD 10)."""
     cnr = _cnr_or_422(body.cnr) if body.cnr else None
     if cnr and (existing := await _existing_case_id(db, user.tenant_id, cnr)):

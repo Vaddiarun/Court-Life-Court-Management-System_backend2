@@ -10,6 +10,7 @@ from app.core.security import hash_password
 from app.models import AuditLog, Tenant, User
 from app.models.enums import Role
 from app.schemas import AuditOut, FirmUpdate, Page, TenantOut, UserCreate, UserOut, UserUpdate
+from app.services.billing import ensure_can_add
 
 router = APIRouter(prefix="/firm", tags=["firm"])
 
@@ -39,6 +40,8 @@ async def create_member(body: UserCreate, actor: Manager, db: DB, request: Reque
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Lawyers can only add clients")
     from app.api.v1.auth import phone_taken
 
+    if body.role != Role.CLIENT:
+        await ensure_can_add(db, actor.tenant_id, "staff")
     if body.email and (await db.execute(select(User.id).where(User.email == body.email.lower()))).first():
         raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered")
     if await phone_taken(db, body.phone):

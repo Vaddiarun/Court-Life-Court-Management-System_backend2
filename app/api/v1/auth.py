@@ -195,8 +195,11 @@ async def otp_verify(body: OtpVerifyIn, db: DB, request: Request):
 
 
 # ------------------------------------------------------------------ firm registration
-async def _unique_slug(db, name: str) -> str:
-    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60] or "firm"
+async def _unique_slug(db, name: str, fallback: str = "firm") -> str:
+    """A valid, unused workspace ID from any text: 'K' -> 'k-firm', 'JSK & Co' -> 'jsk-co'."""
+    base = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")[:60]
+    if not base:
+        base = re.sub(r"[^a-z0-9]+", "-", (fallback or "").lower()).strip("-")[:60] or "firm"
     base = base if len(base) >= 3 else f"{base}-firm"
     slug = base
     while (await db.execute(select(Tenant.id).where(Tenant.slug == slug))).first():
@@ -225,6 +228,10 @@ async def register_firm(body: FirmRegisterIn, db: DB, request: Request):
         contact_phone=body.phone,
         settings={},
     )
+    if settings.BILLING_TRIAL_DAYS > 0:
+        from app.services.billing import start_trial
+
+        start_trial(tenant)
     db.add(tenant)
     await db.flush()
     now = datetime.now(UTC)
@@ -275,7 +282,10 @@ async def update_me(body: PreferencesUpdate, user: CurrentUser, db: DB):
     if "sms_consent" in data:
         user.sms_consent_at = now if data.pop("sms_consent") else None
     if "call_consent" in data:
-        user.call_consent_at = now if data.pop("call_consent") else None
+        agreed = data.pop("call_consent")
+        user.call_consent_at = now if agreed else None
+        if agreed and "notify_call" not in data:
+            user.notify_call = True  # agreeing to calls also switches calls on
     for k, v in data.items():
         setattr(user, k, v)
     await audit(db, user, "user.preferences_updated", "user", user.id, {"fields": sorted(body.model_dump(exclude_unset=True))})

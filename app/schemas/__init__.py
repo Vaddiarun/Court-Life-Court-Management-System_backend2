@@ -105,7 +105,8 @@ class ChangePasswordIn(BaseModel):
 # ------------------------------------------------------------------ tenants
 class TenantIn(BaseModel):
     name: str = Field(min_length=2, max_length=200)
-    slug: str = Field(pattern=r"^[a-z0-9-]{3,80}$")
+    # Workspace ID: any text is accepted and turned into a valid, unique ID by the server.
+    slug: str | None = Field(None, max_length=200)
     plan: Plan = Plan.SMALL_FIRM
     default_language: str = "en"
     contact_email: EmailStr | None = None
@@ -217,6 +218,8 @@ class PreferencesUpdate(BaseModel):
     notify_email: bool | None = None
     notify_sms: bool | None = None
     notify_call: bool | None = None
+    notify_push: bool | None = None
+    notify_daily_digest: bool | None = None
     sms_consent: bool | None = None
     call_consent: bool | None = None
 
@@ -239,6 +242,8 @@ class UserOut(ORM):
     notify_email: bool
     notify_sms: bool
     notify_call: bool
+    notify_push: bool = True
+    notify_daily_digest: bool = True
     call_consent_at: datetime | None
     sms_consent_at: datetime | None
     created_at: datetime
@@ -439,6 +444,66 @@ class HearingOut(ORM):
     notes: str | None
     case_title: str | None = None
     created_at: datetime
+    outcome: str | None = None
+    outcome_note: str | None = None
+    client_message: str | None = None
+    outcome_at: datetime | None = None
+    client_notified_at: datetime | None = None
+
+
+class HearingOutcomeIn(BaseModel):
+    outcome: str = Field(pattern=r"^(adjourned|heard|evidence|reserved|order_passed|disposed|not_reached|other)$")
+    note: str | None = Field(None, max_length=4000)  # internal, for the team
+    next_date: date | None = None
+    next_time: str | None = Field(None, pattern=r"^\d{1,2}:\d{2}$")
+    next_purpose: str | None = Field(None, max_length=300)
+    client_note: str | None = Field(None, max_length=1000)  # added to the client message
+    notify_clients: bool = True
+    deadline_rule: str | None = None  # start a limitation/compliance deadline from this hearing
+    deadline_due: date | None = None  # for rules without a fixed period (e.g. compliance)
+    dry_run: bool = False  # preview the client messages only
+
+
+# ------------------------------------------------------------------ deadlines
+class DeadlineIn(BaseModel):
+    case_id: uuid.UUID
+    rule_key: str = "custom"
+    title: str | None = Field(None, max_length=300)
+    from_date: date | None = None
+    days: int | None = Field(None, ge=1, le=3650)
+    excluded_days: int = Field(0, ge=0, le=3650)
+    due_date: date | None = None
+    notes: str | None = Field(None, max_length=4000)
+
+
+class DeadlineUpdate(BaseModel):
+    rule_key: str | None = None
+    title: str | None = Field(None, max_length=300)
+    from_date: date | None = None
+    days: int | None = Field(None, ge=1, le=3650)
+    excluded_days: int | None = Field(None, ge=0, le=3650)
+    due_date: date | None = None
+    notes: str | None = Field(None, max_length=4000)
+    status: str | None = Field(None, pattern=r"^(open|done|dismissed)$")
+
+
+class DeadlineOut(ORM):
+    id: uuid.UUID
+    case_id: uuid.UUID
+    rule_key: str
+    title: str
+    from_date: date | None
+    days: int | None
+    excluded_days: int
+    due_date: date
+    legal_basis: str | None
+    notes: str | None
+    status: str
+    auto_created: bool
+    created_at: datetime
+    closed_at: datetime | None
+    case_title: str | None = None
+    days_left: int | None = None
 
 
 # ------------------------------------------------------------------ reminders

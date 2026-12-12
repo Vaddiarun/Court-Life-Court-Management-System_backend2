@@ -11,6 +11,9 @@ import time
 
 from app.core.config import settings
 from app.core.db import SessionLocal
+from app.services.digest import send_daily_digests
+from app.services.imports import process_imports
+from app.services.push import send_pending_pushes
 from app.services.reminders import dispatch_due
 from app.services.sync import collect_refreshed, request_refreshes
 
@@ -33,10 +36,13 @@ async def scheduler_loop(stop: asyncio.Event) -> None:
     last_sync = 0.0
     while not stop.is_set():
         await _run(dispatch_due, "reminders")
+        await _run(send_daily_digests, "digest")
+        await _run(send_pending_pushes, "push")
         if time.monotonic() - last_sync >= settings.SYNC_INTERVAL_MINUTES * 60:
             await _run(request_refreshes, "sync.request")
             last_sync = time.monotonic()
         await _run(collect_refreshed, "sync.collect")
+        await _run(process_imports, "imports")
         try:
             await asyncio.wait_for(stop.wait(), timeout=settings.SCHEDULER_INTERVAL_SECONDS)
         except TimeoutError:

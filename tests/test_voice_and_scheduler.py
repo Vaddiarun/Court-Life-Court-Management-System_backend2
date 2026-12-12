@@ -189,7 +189,7 @@ async def test_cron_tick_requires_token_and_runs_jobs(client):
     assert (await client.post(url, headers={"X-Cron-Token": "wrong"})).status_code == 401
     r = await client.post(url, headers={"X-Cron-Token": settings.WEBHOOK_SECRET})
     assert r.status_code == 200, r.text
-    assert set(r.json()) == {"reminders", "collected"}
+    assert set(r.json()) == {"reminders", "digest", "push", "collected", "imports"}
     r = await client.post(url, params={"jobs": "sync"}, headers={"X-Cron-Token": settings.WEBHOOK_SECRET})
     assert r.status_code == 200 and "refresh_requested" in r.json()
     r = await client.post(url, params={"jobs": "nope"}, headers={"X-Cron-Token": settings.WEBHOOK_SECRET})
@@ -202,11 +202,10 @@ async def test_exotel_call_sends_short_customfield_and_greeting_reads_it(client,
 
     import httpx
 
+    import app.core.db as core_db
     from app.core.config import settings
     from app.providers import messaging
     from app.providers.messaging import ExotelVoiceProvider
-
-    import app.core.db as core_db
 
     monkeypatch.setattr(core_db, "SessionLocal", Session)
     sent = {}
@@ -240,3 +239,48 @@ async def test_exotel_call_sends_short_customfield_and_greeting_reads_it(client,
     assert r.text == long_msg
     r = await client.get("/api/v1/webhooks/exotel/greeting", params={"token": tok, "CustomField": "vm:not-a-uuid"})
     assert "reminder from Court Life" in r.text
+
+
+async def test_exotel_greeting_returns_audio_link_for_telugu(client, db, monkeypatch, tmp_path):
+    from app.api.v1 import system as system_api
+    from app.core.config import settings
+    from app.models import VoiceMessage
+    from app.providers import storage as storage_mod
+    from app.providers import tts
+
+    monkeypatch.setattr(settings, "GOOGLE_TTS_ENABLED", True)
+    monkeypatch.setattr(settings, "PUBLIC_BASE_URL", "https://api.example.com")
+    store = storage_mod.LocalStorage(str(tmp_path))
+    monkeypatch.setattr(storage_mod, "get_storage", lambda: store)
+    calls = []
+
+    async def fake_synth(text, language):
+        calls.append(language)
+        return b"ID3-fake-mp3"
+
+    monkeypatch.setattr(tts, "synthesize_mp3", fake_synth)
+    te = VoiceMessage(language="te", text="నమస్కారం అరుణ్")
+    en = VoiceMessage(language="en", text="Hello Arun")
+    db.add_all([te, en])
+    await db.commit()
+    tok = settings.WEBHOOK_SECRET
+
+    r = await client.get("/api/v1/webhooks/exotel/greeting", params={"token": tok, "CustomField": f"vm:{te.id}"})
+    assert r.text == f"https://api.example.com/api/v1/webhooks/exotel/audio/{tok}/{te.id}.mp3"
+    r = await client.get(f"/api/v1/webhooks/exotel/audio/{tok}/{te.id}.mp3")
+    assert r.status_code == 200 and r.headers["content-type"] == "audio/mpeg" and r.content == b"ID3-fake-mp3"
+    assert (await client.get(f"/api/v1/webhooks/exotel/audio/bad/{te.id}.mp3")).status_code == 401
+    assert calls == ["te"]  # synthesised once, then served from storage
+    r = await client.get("/api/v1/webhooks/exotel/greeting", params={"token": tok, "CustomField": f"vm:{en.id}"})
+    assert r.text == "Hello Arun"
+
+    async def broken(text, language):
+        raise tts.TtsError("API disabled")
+
+    monkeypatch.setattr(tts, "synthesize_mp3", broken)
+    te2 = VoiceMessage(language="te", text="రెండవ సందేశం")
+    db.add(te2)
+    await db.commit()
+    r = await client.get("/api/v1/webhooks/exotel/greeting", params={"token": tok, "CustomField": f"vm:{te2.id}"})
+    assert r.text == "రెండవ సందేశం"  # falls back to text rather than silence
+    assert system_api is not None

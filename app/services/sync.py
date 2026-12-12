@@ -23,8 +23,10 @@ from app.models import Case, CaseEvent, CaseSnapshot, Hearing, SyncRun, User
 from app.models.enums import CaseSource, HearingSource
 from app.providers.court import get_court_provider
 from app.providers.court.base import CaseNotFound, CaseRecord, CourtDataProvider, ProviderError
+from app.services.deadlines import auto_deadline_on_disposal
 from app.services.notify import case_team_ids, notify_users
 from app.services.reminders import create_auto_hearing_reminder
+from app.services.updates import auto_update_after_sync, notify_new_orders
 from app.services.usage import record_usage
 
 TRACKED_FIELDS = (
@@ -56,6 +58,14 @@ COPY_FIELDS = (
     "next_hearing_date",
     "is_disposed",
 )
+
+
+def _decided_on(record: CaseRecord, today) -> "date":
+    """Best guess of the judgment date: the latest order, else the latest past hearing, else today."""
+    dates = [o.order_date for o in record.orders if o.order_date and o.order_date <= today]
+    if not dates:
+        dates = [h.hearing_date for h in record.hearings if h.hearing_date and h.hearing_date <= today]
+    return max(dates) if dates else today
 
 
 def compute_next_sync(case: Case, now: datetime) -> datetime | None:
@@ -156,15 +166,21 @@ async def ingest_record(
     changed = new_hash != case.last_snapshot_hash
     events: list[CaseEvent] = []
 
+    new_orders: list = []
+    was_disposed = case.is_disposed
     if changed:
         prev_orders = 0
+        prev_order_keys: set = set()
         if not first_sync:
             prev_snap = (
                 await db.execute(
                     select(CaseSnapshot).where(CaseSnapshot.case_id == case.id).order_by(CaseSnapshot.fetched_at.desc()).limit(1)
                 )
             ).scalar_one_or_none()
-            prev_orders = len((prev_snap.data or {}).get("orders", [])) if prev_snap else 0
+            prev_list = (prev_snap.data or {}).get("orders", []) if prev_snap else []
+            prev_orders = len(prev_list)
+            prev_order_keys = {(str(o.get("order_date")), o.get("title")) for o in prev_list}
+            new_orders = [o for o in record.orders if (str(o.order_date), o.title) not in prev_order_keys]
             for f in TRACKED_FIELDS:
                 old, new = _fmt(getattr(case, f)), _fmt(getattr(record, f))
                 if old != new:
@@ -190,6 +206,9 @@ async def ingest_record(
                     )
                 )
         old_next = case.next_hearing_date
+        if not first_sync:
+            # "what happened today" for clients, before the case row takes the new values
+            await auto_update_after_sync(db, case, old_next, record, local_date(now))
         apply_record(case, record, provider_name)
         case.last_snapshot_hash = new_hash
         db.add(
@@ -201,6 +220,9 @@ async def ingest_record(
         if record.next_hearing_date and record.next_hearing_date != old_next and record.next_hearing_date >= local_date(now):
             await db.flush()
             await create_auto_hearing_reminder(db, case, record.next_hearing_date)
+        if record.is_disposed and not was_disposed:
+            await db.flush()
+            await auto_deadline_on_disposal(db, case, _decided_on(record, local_date(now)))
 
     case.last_synced_at = now
     case.last_sync_error = None
@@ -220,6 +242,7 @@ async def ingest_record(
             f"{e.field}: {e.old_value or '-'} -> {e.new_value or '-'}" if e.field else (e.new_value or e.event_type) for e in events
         )[:500]
         recipients = await case_team_ids(db, case, include_clients=False)
+        await notify_new_orders(db, case, new_orders, recipients)
         await notify_users(
             db,
             recipients,

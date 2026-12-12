@@ -14,3 +14,7 @@ celery>=5.4
 redis>=5.0
 aioboto3>=13.0
 google-cloud-storage>=2.18
+openpyxl>=3.1
+pypdf>=4.0
+pywebpush>=2.0
+reportlab>=4.0

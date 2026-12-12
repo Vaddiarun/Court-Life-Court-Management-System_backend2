@@ -72,6 +72,12 @@ class Settings(BaseSettings):
     CALL_WINDOW_START_HOUR: int = 9  # calls only between 09:00 and 21:00 local
     CALL_WINDOW_END_HOUR: int = 21
     AUTO_REMINDER_OFFSETS: list[int] = [3, 1, 0]
+    # Phone push notifications: contact address sent to browser push services (required by them).
+    PUSH_CONTACT_EMAIL: str = "jska.cpl@gmail.com"
+    # Daily summary of today's hearings, sent once a day from this local hour.
+    DIGEST_HOUR: int = 8
+    # Channels for automatic hearing reminders when a firm has not chosen its own (Firm settings).
+    AUTO_REMINDER_CHANNELS: list[str] = ["in_app", "email", "call"]
 
     # Voice: "mock" | "twilio" | "exotel"
     VOICE_PROVIDER: str = "mock"
@@ -81,12 +87,26 @@ class Settings(BaseSettings):
     TWILIO_VOICE_MAP: dict[str, str] = {}  # optional overrides, e.g. {"ta": "Google.ta-IN-Standard-B"}
     # Public https URL of this API (e.g. an ngrok / cloudflared tunnel) so providers can post call status back.
     PUBLIC_BASE_URL: str = ""
+    # Billing (Razorpay). Empty keys = mock payments (development and tests only).
+    RAZORPAY_KEY_ID: str = ""
+    RAZORPAY_KEY_SECRET: str = ""
+    RAZORPAY_WEBHOOK_SECRET: str = ""
+    BILLING_TRIAL_DAYS: int = 14
+    BILLING_ENFORCE: bool = False  # True = expired firms / plan limits block adding cases and staff
+    BILLING_GST_RATE: float = 18.0  # prices are GST-inclusive
+    BILLING_SELLER_NAME: str = "JSK Associates Consulting Private Limited"
+    BILLING_SELLER_GSTIN: str = ""
+    BILLING_SELLER_ADDRESS: str = ""
+    BILLING_SELLER_EMAIL: str = ""
     EXOTEL_SUBDOMAIN: str = "api.exotel.com"
     EXOTEL_ACCOUNT_SID: str = ""
     EXOTEL_API_KEY: str = ""
     EXOTEL_API_TOKEN: str = ""
     EXOTEL_CALLER_ID: str = ""
     EXOTEL_FLOW_URL: str = ""  # Exotel app/flow that plays the reminder
+    # Natural voices for non-English calls (Exotel's robot voice is English-only).
+    GOOGLE_TTS_ENABLED: bool = False
+    GOOGLE_TTS_LANGUAGES: str = "hi,te,ta,ur,kn,ml,mr,bn,gu,pa"
     CALL_MAX_ATTEMPTS: int = 3
     CALL_RETRY_MINUTES: int = 10
 

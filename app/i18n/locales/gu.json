@@ -1,0 +1,5 @@
+{
+  "reminder.call": "નમસ્તે $name. આ $firm તરફથી એક રિમાઇન્ડર છે. $title $event_date ના રોજ નિર્ધારિત છે. $case_line આભાર.",
+  "reminder.case_line": "કેસ: $case_title. ",
+  "call.test": "નમસ્તે $name. આ Court Life તરફથી એક ટેસ્ટ કૉલ છે. તમારી સુનાવણીના રિમાઇન્ડર આ રીતે સંભળાશે. આભાર."
+}

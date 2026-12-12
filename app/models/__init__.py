@@ -70,7 +70,10 @@ class User(IdMixin, TimestampMixin, Base):
     notify_in_app: Mapped[bool] = mapped_column(Boolean, default=True)
     notify_email: Mapped[bool] = mapped_column(Boolean, default=True)
     notify_sms: Mapped[bool] = mapped_column(Boolean, default=False)
-    notify_call: Mapped[bool] = mapped_column(Boolean, default=False)
+    notify_call: Mapped[bool] = mapped_column(Boolean, default=True)  # still needs call_consent_at
+    notify_push: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    notify_daily_digest: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    last_digest_on: Mapped[date | None] = mapped_column(Date)
     call_consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     sms_consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -129,6 +132,35 @@ class Case(IdMixin, TimestampMixin, Base):
     lead_lawyer_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     description: Mapped[str | None] = mapped_column(Text)
+
+
+class CaseImport(IdMixin, TimestampMixin, Base):
+    """A bulk 'add these CNRs' request (file upload or pasted text). Rows are fetched from the
+    court provider in the background, a few at a time, so large lists don't time out."""
+
+    __tablename__ = "case_imports"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    source_name: Mapped[str | None] = mapped_column(String(300))
+    lead_lawyer_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    sync_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class CaseImportItem(IdMixin, Base):
+    __tablename__ = "case_import_items"
+    import_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("case_imports.id", ondelete="CASCADE"), index=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"))
+    cnr: Mapped[str] = mapped_column(String(16))
+    # pending -> waiting (asked court site for a new case) -> added | exists | not_found | failed
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    case_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("cases.id", ondelete="SET NULL"))
+    title: Mapped[str | None] = mapped_column(String(500))
+    message: Mapped[str | None] = mapped_column(String(500))
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_try_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class CaseLookupCache(IdMixin, Base):
@@ -212,6 +244,36 @@ class Hearing(IdMixin, TimestampMixin, Base):
     source: Mapped[str] = mapped_column(String(20), default="manual")
     notes: Mapped[str | None] = mapped_column(Text)
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    # What happened at this hearing (recorded by the team, usually from court) and the
+    # plain-language update sent to the clients.
+    outcome: Mapped[str | None] = mapped_column(String(30))
+    outcome_note: Mapped[str | None] = mapped_column(Text)
+    client_message: Mapped[str | None] = mapped_column(Text)
+    outcome_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    outcome_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    client_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Deadline(IdMixin, TimestampMixin, Base):
+    """A date the team must act by: appeal / review / revision limitation, written statement,
+    compliance with an order, or any custom date. Each open deadline has a reminder."""
+
+    __tablename__ = "deadlines"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey(TENANT_FK, ondelete="CASCADE"), index=True)
+    case_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("cases.id", ondelete="CASCADE"), index=True)
+    rule_key: Mapped[str] = mapped_column(String(40), default="custom")
+    title: Mapped[str] = mapped_column(String(300))
+    from_date: Mapped[date | None] = mapped_column(Date)  # order / judgment / service date
+    days: Mapped[int | None] = mapped_column(Integer)
+    excluded_days: Mapped[int] = mapped_column(Integer, default=0)  # e.g. time taken for certified copy
+    due_date: Mapped[date] = mapped_column(Date, index=True)
+    legal_basis: Mapped[str | None] = mapped_column(String(200))
+    notes: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="open", index=True)  # open | done | dismissed
+    auto_created: Mapped[bool] = mapped_column(Boolean, default=False)
+    reminder_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("reminders.id", ondelete="SET NULL"))
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Document(IdMixin, TimestampMixin, Base):
@@ -324,6 +386,51 @@ class Notification(IdMixin, Base):
     case_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("cases.id", ondelete="CASCADE"))
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    pushed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class PushSubscription(IdMixin, Base):
+    """A browser / installed app that accepts phone push notifications for a user."""
+
+    __tablename__ = "push_subscriptions"
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    endpoint: Mapped[str] = mapped_column(Text, unique=True)
+    p256dh: Mapped[str] = mapped_column(String(200))
+    auth: Mapped[str] = mapped_column(String(100))
+    user_agent: Mapped[str | None] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Payment(IdMixin, TimestampMixin, Base):
+    """A subscription payment through Razorpay (one order = one billing period)."""
+
+    __tablename__ = "payments"
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey(TENANT_FK, ondelete="CASCADE"), index=True)
+    plan: Mapped[str] = mapped_column(String(30))
+    cycle: Mapped[str] = mapped_column(String(10))  # monthly | yearly
+    amount_paise: Mapped[int] = mapped_column(Integer)  # total charged, GST included
+    gst_paise: Mapped[int] = mapped_column(Integer, default=0)
+    currency: Mapped[str] = mapped_column(String(3), default="INR")
+    status: Mapped[str] = mapped_column(String(20), default="created", index=True)  # created | paid | failed
+    provider: Mapped[str] = mapped_column(String(20), default="razorpay")
+    order_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    payment_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    method: Mapped[str | None] = mapped_column(String(30))
+    period_start: Mapped[date | None] = mapped_column(Date)
+    period_end: Mapped[date | None] = mapped_column(Date)
+    invoice_no: Mapped[str | None] = mapped_column(String(40), unique=True)
+    buyer_gstin: Mapped[str | None] = mapped_column(String(20))
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    error: Mapped[str | None] = mapped_column(Text)
+
+
+class AppSetting(Base):
+    """Small server-generated values kept in the database (e.g. the push signing key)."""
+
+    __tablename__ = "app_settings"
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
 
 
 class ApiUsage(IdMixin, Base):
